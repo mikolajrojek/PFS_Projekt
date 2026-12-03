@@ -1,4 +1,5 @@
 import io
+import sys
 import requests
 import numpy as np
 import pandas as pd
@@ -21,17 +22,78 @@ from scipy.ndimage import (
 )
 
 # ---------------------------------------------------------
-# 1. Configuration (Park Jordana & Kraków Calibration Window)
+# 1. Location Registry & Selection
 # ---------------------------------------------------------
-CENTER_LAT = 50.0628      # 50°03'46" N
-CENTER_LON = 19.9161      # 19°54'58" E
-HALF_SIDE_M = 1000.0      # 1,000 m each side -> 2 km x 2 km Park Jordana AOI
+LOCATIONS = {
+    "1": {
+        "slug": "park_jordana",
+        "name": "Park im. Henryka Jordana",
+        "lat": 50.0628,
+        "lon": 19.9161,
+        "ndvi_threshold": 0.55,
+    },
+    "2": {
+        "slug": "park_bednarza",
+        "name": "Park im. Wojciecha Bednarza (Stare Podgórze)",
+        "lat": 50.0425,
+        "lon": 19.9472,
+        "ndvi_threshold": 0.55,
+    },
+    "3": {
+        "slug": "cmentarz_rakowicki",
+        "name": "Cmentarz Rakowicki",
+        "lat": 50.0748,
+        "lon": 19.9542,
+        "ndvi_threshold": 0.50,  # Slightly lower due to paths/tombstones under tree canopy
+    },
+    "4": {
+        "slug": "laki_nowohuckie",
+        "name": "Łąki Nowohuckie",
+        "lat": 50.0668,
+        "lon": 20.0370,
+        "ndvi_threshold": 0.55,
+    },
+}
+
+# Set to "1", "2", "3", "4" (or a slug like "laki_nowohuckie") to skip the interactive prompt,
+# or leave as None to choose in the terminal when running the script.
+SELECTED_LOCATION = "4"
+
+
+def choose_location():
+    choice = sys.argv[1].strip().lower() if len(sys.argv) > 1 else SELECTED_LOCATION
+    if choice is None:
+        print("Choose a location in Kraków:")
+        for key, info in LOCATIONS.items():
+            print(f"  [{key}] {info['name']} ({info['lat']:.4f}°N, {info['lon']:.4f}°E)")
+        choice = input("Enter number [1-4] (default 1): ").strip().lower() or "1"
+
+    if choice in LOCATIONS:
+        return LOCATIONS[choice]
+    for info in LOCATIONS.values():
+        if choice == info["slug"]:
+            return info
+    raise ValueError(f"Unknown location '{choice}'. Use 1-4 or one of {[v['slug'] for v in LOCATIONS.values()]}.")
+
+
+loc = choose_location()
+LOC_SLUG = loc["slug"]
+LOC_NAME = loc["name"]
+CENTER_LAT = loc["lat"]
+CENTER_LON = loc["lon"]
+NDVI_THRESHOLD = loc["ndvi_threshold"]
+
+print(f"\nSelected: {LOC_NAME} ({CENTER_LAT:.4f}°N, {CENTER_LON:.4f}°E) | NDVI threshold = {NDVI_THRESHOLD}\n")
+
+# ---------------------------------------------------------
+# 2. Spatial & Temporal Configuration
+# ---------------------------------------------------------
+HALF_SIDE_M = 1000.0      # 1,000 m each side -> 2 km x 2 km local AOI
 HALF_TRAIN_M = 7000.0     # 7,000 m each side -> 14 km x 14 km Kraków domain for S3 downscaling
 
 DATE_RANGE = "2026-06-01/2026-06-30"
 UTM_CRS = "EPSG:32634"    # WGS 84 / UTM zone 34N (metric CRS for Kraków)
 
-NDVI_THRESHOLD = 0.55     # Vegetation threshold for park boundary detection
 RING_STEP_M = 50          # Distance ring interval [m]
 MAX_RING_M = 800          # Maximum ring contour distance drawn [m]
 
@@ -40,7 +102,7 @@ to_wgs84 = Transformer.from_crs(UTM_CRS, "EPSG:4326", always_xy=True)
 
 cx, cy = to_utm.transform(CENTER_LON, CENTER_LAT)
 
-# 2 km x 2 km Park Jordana AOI bounds
+# 2 km x 2 km local AOI bounds
 xmin, ymin, xmax, ymax = (
     cx - HALF_SIDE_M,
     cy - HALF_SIDE_M,
@@ -61,14 +123,13 @@ train_wgs84_bbox = [
 ]
 
 # ---------------------------------------------------------
-# 2. Query Microsoft Planetary Computer STAC API
+# 3. Query Microsoft Planetary Computer STAC API
 # ---------------------------------------------------------
 catalog = pystac_client.Client.open(
     "https://planetarycomputer.microsoft.com/api/stac/v1",
     modifier=planetary_computer.sign_inplace,
 )
 
-# Sentinel-2 L2A scenes in June 2026
 s2_search = catalog.search(
     collections=["sentinel-2-l2a"],
     bbox=train_wgs84_bbox,
@@ -80,7 +141,6 @@ if not s2_items:
     raise RuntimeError("No Sentinel-2 scenes found in DATE_RANGE.")
 print(f"Found {len(s2_items)} candidate Sentinel-2 scenes in June 2026.")
 
-# Sentinel-3 SLSTR Level-2 LST scenes in June 2026 (daytime descending passes)
 s3_search = catalog.search(
     collections=["sentinel-3-slstr-lst-l2-netcdf"],
     bbox=train_wgs84_bbox,
@@ -97,7 +157,7 @@ if not s3_items:
 print(f"Found {len(s3_items)} candidate daytime Sentinel-3 SLSTR scenes in June 2026.")
 
 # ---------------------------------------------------------
-# 3. Helper: Windowed COG Reader for Sentinel-2
+# 4. Helper: Windowed COG Reader for Sentinel-2
 # ---------------------------------------------------------
 def read_s2_window(item, asset_name, bounds, target_res, ref_da=None, resampling=Resampling.bilinear):
     b_xmin, b_ymin, b_xmax, b_ymax = bounds
@@ -112,7 +172,7 @@ def read_s2_window(item, asset_name, bounds, target_res, ref_da=None, resampling
     return da_utm.rio.clip_box(minx=b_xmin, miny=b_ymin, maxx=b_xmax, maxy=b_ymax)
 
 # ---------------------------------------------------------
-# 4. Compute June 2026 Sentinel-2 Composites (10 m AOI & 20 m Kraków)
+# 5. Compute June 2026 Sentinel-2 Composites (10 m AOI & 20 m Kraków)
 # ---------------------------------------------------------
 ndvi_aoi_list, ndbi_aoi_list = [], []
 ndvi_train_list, ndbi_train_list, ndwi_train_list = [], [], []
@@ -122,7 +182,7 @@ ref_train_20m = None
 
 print("\nProcessing Sentinel-2 scenes:")
 for item in s2_items:
-    # 10 m bands for 2 km x 2 km Park Jordana AOI
+    # 10 m bands for 2 km x 2 km local AOI
     b04_aoi = read_s2_window(item, "B04", (xmin, ymin, xmax, ymax), 10, ref_da=ref_aoi_10m)
     if ref_aoi_10m is None:
         ref_aoi_10m = b04_aoi
@@ -173,7 +233,7 @@ for item in s2_items:
         used_s2_dates.append(date_str)
         print(f"  + Included {item.id} ({date_str}) — valid AOI pixels: {valid_frac * 100:.1f}%")
     else:
-        print(f"  - Skipped  {item.id} ({date_str}) — 100% cloud-masked over Park Jordana")
+        print(f"  - Skipped  {item.id} ({date_str}) — 100% cloud-masked over {LOC_NAME}")
 
 if not ndvi_aoi_list:
     raise RuntimeError("All June 2026 Sentinel-2 scenes were completely cloud-covered over the AOI.")
@@ -190,7 +250,7 @@ ndwi = ndwi_train_mean.rio.reproject_match(ndvi, resampling=Resampling.bilinear)
 print(f"Averaged {len(ndvi_aoi_list)} Sentinel-2 scenes ({', '.join(used_s2_dates)}).")
 
 # ---------------------------------------------------------
-# 5. Collect & Grid June 2026 Sentinel-3 SLSTR LST (1,000 m)
+# 6. Collect & Grid June 2026 Sentinel-3 SLSTR LST (1,000 m)
 # ---------------------------------------------------------
 def open_nc_asset(item, candidate_keys, mask_and_scale=True):
     for key in candidate_keys:
@@ -204,7 +264,6 @@ def open_nc_asset(item, candidate_keys, mask_and_scale=True):
             )
     raise KeyError(f"None of {candidate_keys} found in item assets: {list(item.assets.keys())}")
 
-# Target 1,000 m grid aligned to exact 50x50 blocks of the 20 m training raster (14 x 14 cells)
 ndvi_1km = ndvi_train_mean.coarsen(x=50, y=50, boundary="trim").mean()
 ndbi_1km = ndbi_train_mean.coarsen(x=50, y=50, boundary="trim").mean()
 ndwi_1km = ndwi_train_mean.coarsen(x=50, y=50, boundary="trim").mean()
@@ -230,17 +289,14 @@ for item in s3_items:
     lat_2d = ds_geo["latitude_in"].values.astype("float64")
     lon_2d = ds_geo["longitude_in"].values.astype("float64")
 
-    # Cloud masking using integer SLSTR flags_in bitmasks
     cloud_mask = np.zeros_like(lst_k, dtype=bool)
     if "cloud_in" in ds_flg:
         cloud_mask |= ds_flg["cloud_in"].values > 0
     if "confidence_in" in ds_flg:
-        # Bit 14 (0x4000) in SLSTR confidence_in is summary_cloud
         cloud_mask |= (ds_flg["confidence_in"].values.astype("uint16") & 0x4000) > 0
 
     lst_c_swath = np.where((~cloud_mask) & np.isfinite(lst_k) & (lst_k > 200.0), lst_k - 273.15, np.nan)
 
-    # Project swath centers to UTM 34N and crop to calibration window + 2 km buffer
     sx, sy = to_utm.transform(lon_2d, lat_2d)
     in_box = (
         (sx >= txmin - 2000) & (sx <= txmax + 2000)
@@ -255,7 +311,6 @@ for item in s3_items:
     src_pts = np.column_stack([sx[in_box], sy[in_box]])
     src_vals = lst_c_swath[in_box]
 
-    # Interpolate onto 1,000 m grid and mask cells > 1,200 m away from any clear swath pixel
     interp_vals = griddata(src_pts, src_vals, target_pts_1km, method="linear")
     nearest_dist, _ = cKDTree(src_pts).query(target_pts_1km, k=1)
     interp_vals[nearest_dist > 1200.0] = np.nan
@@ -278,7 +333,7 @@ s3_obs_1km = np.sum(np.isfinite(s3_stack), axis=0)
 print(f"Averaged {len(s3_lst_grids)} daytime Sentinel-3 scenes ({', '.join(used_s3_dates)}).")
 
 # ---------------------------------------------------------
-# 6. Downscale Sentinel-3 LST (1,000 m -> 10 m) via Multi-Index Thermal Sharpening
+# 7. Downscale Sentinel-3 LST (1,000 m -> 10 m) via Multi-Index Thermal Sharpening
 # ---------------------------------------------------------
 def build_features(ndvi_arr, ndbi_arr, ndwi_arr):
     return np.column_stack([
@@ -304,14 +359,13 @@ X_raw = build_features(
 )
 y_train = lst_s3_1km[train_valid]
 
-# Standardize predictors and fit Ridge Regression (L2 penalty prevents overfitting)
 feat_mean = X_raw.mean(axis=0)
 feat_std = np.where(X_raw.std(axis=0) > 1e-6, X_raw.std(axis=0), 1.0)
 X_std = np.column_stack([np.ones(len(y_train)), (X_raw - feat_mean) / feat_std])
 
 ridge_lambda = 2.0
 reg_matrix = ridge_lambda * np.eye(X_std.shape[1])
-reg_matrix[0, 0] = 0.0  # Do not penalize intercept
+reg_matrix[0, 0] = 0.0
 beta = np.linalg.solve(X_std.T @ X_std + reg_matrix, X_std.T @ y_train)
 
 def predict_lst(ndvi_grid, ndbi_grid, ndwi_grid):
@@ -320,7 +374,6 @@ def predict_lst(ndvi_grid, ndbi_grid, ndwi_grid):
     f_std = np.column_stack([np.ones(len(f_raw)), (f_raw - feat_mean) / feat_std])
     return (f_std @ beta).reshape(shape)
 
-# 1 km model prediction & 1 km residuals across Kraków
 lst_pred_1km = predict_lst(ndvi_1km.values, ndbi_1km.values, ndwi_1km.values)
 rmse_1km = float(np.sqrt(np.nanmean((y_train - lst_pred_1km[train_valid]) ** 2)))
 r2_1km = float(1.0 - np.nansum((y_train - lst_pred_1km[train_valid]) ** 2) / np.nansum((y_train - y_train.mean()) ** 2))
@@ -339,7 +392,6 @@ obs_1km_da = xr.DataArray(
     dims=("y", "x"),
 ).rio.write_crs(UTM_CRS)
 
-# Predict 10 m LST over Park Jordana AOI + add bilinearly interpolated 1 km residuals
 lst_pred_10m = predict_lst(ndvi.values, ndbi.values, ndwi.values)
 residual_10m = residual_1km_da.rio.reproject_match(ndvi, resampling=Resampling.bilinear).values
 s3_obs_10m = obs_1km_da.rio.reproject_match(ndvi, resampling=Resampling.nearest).values
@@ -352,7 +404,7 @@ lst_c = xr.DataArray(
 ).rio.write_crs(UTM_CRS)
 
 # ---------------------------------------------------------
-# 7. Park Boundary from Composite NDVI & 50 m Distance Rings
+# 8. Site Boundary from Composite NDVI & 50 m Distance Rings
 # ---------------------------------------------------------
 ndvi_vals = np.nan_to_num(ndvi.values, nan=-1.0)
 veg_raw = ndvi_vals >= NDVI_THRESHOLD
@@ -371,21 +423,22 @@ if center_label == 0:
     nearest = np.argmin((veg_rows - row_idx) ** 2 + (veg_cols - col_idx) ** 2)
     center_label = labeled_regions[veg_rows[nearest], veg_cols[nearest]]
 
-park_mask = binary_fill_holes(labeled_regions == center_label)
-park_area_ha = np.sum(park_mask) * (10 * 10) / 10000.0
-print(f"Detected Park Jordana area (June 2026 mean NDVI >= {NDVI_THRESHOLD}): {park_area_ha:.2f} ha")
+site_mask = binary_fill_holes(labeled_regions == center_label)
+site_area_ha = np.sum(site_mask) * (10 * 10) / 10000.0
+print(f"Detected {LOC_NAME} area (June 2026 mean NDVI >= {NDVI_THRESHOLD}): {site_area_ha:.2f} ha")
 
-dist_m = distance_transform_edt(~park_mask, sampling=10.0)
+dist_m = distance_transform_edt(~site_mask, sampling=10.0)
 ring_id = np.ceil(dist_m / RING_STEP_M).astype("int16")
-ring_id[park_mask] = 0
+ring_id[site_mask] = 0
 
 # ---------------------------------------------------------
-# 8. Structured 10x10 m Grid Table (Coordinates, NDVI, NDBI, Downscaled S3 LST)
+# 9. Structured 10x10 m Grid Table (Coordinates, NDVI, NDBI, Downscaled S3 LST)
 # ---------------------------------------------------------
 X_utm, Y_utm = np.meshgrid(ndvi.x.values, ndvi.y.values)
 LON, LAT = to_wgs84.transform(X_utm, Y_utm)
 
 grid_df = pd.DataFrame({
+    "location": LOC_SLUG,
     "lon": LON.ravel(),
     "lat": LAT.ravel(),
     "x_utm": X_utm.ravel(),
@@ -395,18 +448,19 @@ grid_df = pd.DataFrame({
     "lst_c": lst_c.values.ravel(),
     "s2_valid_scenes": s2_obs_count.values.ravel(),
     "s3_valid_scenes": s3_obs_10m.ravel(),
-    "dist_to_park_m": dist_m.ravel(),
+    "dist_to_boundary_m": dist_m.ravel(),
     "ring_id": ring_id.ravel(),
 })
 
-grid_df.to_csv("park_jordana_10m_grid.csv", index=False)
-print(f"Saved {len(grid_df):,} grid points (10x10 m centers) to park_jordana_10m_grid.csv")
+csv_filename = f"{LOC_SLUG}_10m_grid.csv"
+grid_df.to_csv(csv_filename, index=False)
+print(f"Saved {len(grid_df):,} grid points (10x10 m centers) to {csv_filename}")
 print(grid_df.head())
 
 # ---------------------------------------------------------
-# 9. Zonal Statistics per 50 m Ring
+# 10. Zonal Statistics per 50 m Ring
 # ---------------------------------------------------------
-ring_labels = ["Park (0 m)"]
+ring_labels = ["Inside (0 m)"]
 mean_ndvi_rings = [float(grid_df.loc[grid_df["ring_id"] == 0, "ndvi"].mean())]
 mean_ndbi_rings = [float(grid_df.loc[grid_df["ring_id"] == 0, "ndbi"].mean())]
 mean_lst_rings = [float(grid_df.loc[grid_df["ring_id"] == 0, "lst_c"].mean())]
@@ -420,7 +474,7 @@ for r in range(1, max_ring_idx + 1):
     mean_lst_rings.append(float(subset["lst_c"].mean()))
 
 # ---------------------------------------------------------
-# 10. Visualization with Geographical Coordinates (WGS84)
+# 11. Visualization with Geographical Coordinates (WGS84)
 # ---------------------------------------------------------
 fig, axes = plt.subplots(2, 2, figsize=(16, 13), constrained_layout=True)
 
@@ -481,7 +535,7 @@ for ax, lon_grid, lat_grid, values, title, cmap, vmin, vmax, cbar_label, line_co
     ax.contour(
         LON,
         LAT,
-        park_mask.astype(float),
+        site_mask.astype(float),
         levels=[0.5],
         colors="lime",
         linewidths=2.2,
@@ -526,16 +580,19 @@ ax_lst.tick_params(axis="y", labelcolor="crimson")
 
 ax_prof.set_xticks(x_pos)
 ax_prof.set_xticklabels(ring_labels, rotation=45, ha="right", fontsize=8.5)
-ax_prof.set_title("June 2026 Radial Profile Every 50 m (Downscaled Sentinel-3)", fontsize=11.5, fontweight="bold")
+ax_prof.set_title(f"June 2026 Radial Profile Every 50 m — {LOC_NAME}", fontsize=11.5, fontweight="bold")
 
 lines = l1 + l2 + l3
 labels = [l.get_label() for l in lines]
 ax_prof.legend(lines, labels, loc="center right", fontsize=9)
 
 fig.suptitle(
-    "Park Jordana, Kraków — June 2026 Sentinel-2 + Downscaled Sentinel-3 SLSTR LST (10 m)",
+    f"{LOC_NAME}, Kraków — June 2026 Sentinel-2 + Downscaled Sentinel-3 SLSTR LST (10 m)",
     fontsize=13.5,
     fontweight="bold",
 )
-plt.savefig("park_jordana_s3_downscaled.png", dpi=200)
+
+png_filename = f"{LOC_SLUG}_s3_downscaled.png"
+plt.savefig(png_filename, dpi=200)
+print(f"Saved plot to {png_filename}")
 plt.show()
